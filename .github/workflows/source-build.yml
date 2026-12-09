@@ -1,0 +1,101 @@
+name: AL-YAHYAWI JCG Q20 - Full ImmortalWrt Source Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jcg-q20-full-source-build
+  cancel-in-progress: false
+
+jobs:
+  source-build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout AL-YAHYAWI build definitions
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack asciidoc autoconf automake autopoint binutils bison build-essential             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext             gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool libelf-dev             libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev             libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm             mkisofs msmtp nano ninja-build p7zip-full patch pkgconf python3 python3-pip             python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons             squashfs-tools subversion swig texinfo uglifyjs unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Fetch full ImmortalWrt source
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch openwrt-23.05 https://github.com/immortalwrt/immortalwrt.git immortalwrt
+          cd immortalwrt
+          git rev-parse HEAD | tee ../immortalwrt-source-commit.txt
+          test -f target/linux/ramips/image/mt7621.mk
+          grep -n -A12 -B4 'jcg_q20' target/linux/ramips/image/mt7621.mk
+
+      - name: Verify MT7915 source and collect power-control evidence
+        run: |
+          set -euxo pipefail
+          cd immortalwrt
+          git clone --depth 1 https://github.com/openwrt/mt76.git ../mt76-reference
+          test -f ../mt76-reference/mt7915/mcu.c
+          test -f ../mt76-reference/mt7915/eeprom.h
+          {
+            echo '## Source revisions'
+            echo "- ImmortalWrt: $(git -C . rev-parse HEAD)"
+            echo "- mt76 reference: $(git -C ../mt76-reference rev-parse HEAD)"
+            echo
+            echo '## MT7915 transmit-power code references'
+            grep -n -i -E 'txpower|sku|power' ../mt76-reference/mt7915/mcu.c | head -n 160 || true
+            echo
+            echo '## EEPROM calibration references'
+            grep -n -i -E 'power|sku|target|delta|tssi' ../mt76-reference/mt7915/eeprom.h | head -n 120 || true
+          } > ../wifi-driver-audit.txt
+
+      - name: Configure JCG Q20 full-source build
+        run: |
+          set -euxo pipefail
+          cd immortalwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cat > .config <<'EOF'
+          CONFIG_TARGET_ramips=y
+          CONFIG_TARGET_ramips_mt7621=y
+          CONFIG_TARGET_ramips_mt7621_DEVICE_jcg_q20-pb-boot=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_iwinfo=y
+          CONFIG_PACKAGE_wireless-regdb=y
+          CONFIG_PACKAGE_kmod-mt7915e=y
+          CONFIG_PACKAGE_kmod-mt76=y
+          CONFIG_PACKAGE_hostapd-utils=y
+          CONFIG_PACKAGE_iperf3=y
+          EOF
+          make defconfig
+          grep -E 'CONFIG_TARGET_ramips|CONFIG_PACKAGE_(iw|iwinfo|wireless-regdb|kmod-mt7915)' .config
+
+      - name: Build full firmware from source
+        run: |
+          set -euxo pipefail
+          cd immortalwrt
+          make download -j2
+          make -j2 V=s
+
+      - name: Verify output images and checksums
+        run: |
+          set -euxo pipefail
+          mkdir -p output
+          find immortalwrt/bin/targets/ramips/mt7621 -maxdepth 1 -type f \( -name '*jcg_q20*' -o -name '*pb-boot*' \) -exec cp -v {} output/ \;
+          test -n "$(find output -maxdepth 1 -type f -print -quit)"
+          sha256sum output/* | tee output/SHA256SUMS
+          ls -lh output/
+
+      - name: Upload source-built firmware and audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: AL-YAHYAWI-JCG-Q20-Full-Source-Build
+          path: |
+            output/
+            immortalwrt-source-commit.txt
+            wifi-driver-audit.txt
+          if-no-files-found: error
